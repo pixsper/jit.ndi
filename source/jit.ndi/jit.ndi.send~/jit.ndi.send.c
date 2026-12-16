@@ -110,6 +110,7 @@ typedef struct _jit_ndi_send
 	ColorMode attrColorMode;
 	t_atom_long attrFramerate;
 	t_bool attrFlip;
+	t_bool attrAlpha;
 	t_bool attrTallyOnProgram;
 	t_bool attrTallyOnPreview;
 	t_bool attrPtzEnable;
@@ -304,6 +305,13 @@ t_jit_err jit_ndi_send_init()
 	object_addattr_parse(attr, "style", _jit_sym_symbol, 0, "onoff");
 	object_addattr_parse(attr, "order", _jit_sym_long, 0, "5");
 
+	attr = jit_object_new(_jit_sym_jit_attr_offset, "alpha", _jit_sym_char, attrflags,
+	                      (method)0L, (method)0L, calcoffset(t_jit_ndi_send, attrAlpha));
+	jit_class_addattr(_jit_ndi_send_class, attr);
+	object_addattr_parse(attr, "label", _jit_sym_symbol, 0, "\"Send Alpha\"");
+	object_addattr_parse(attr, "style", _jit_sym_symbol, 0, "onoff");
+	object_addattr_parse(attr, "order", _jit_sym_long, 0, "4");
+
 	attr = jit_object_new(_jit_sym_jit_attr_offset, "ptz_enable", _jit_sym_char, attrflags,
 	                      (method)0L, (method)jit_ndi_send_setattr_ptz_enable,
 	                      calcoffset(t_jit_ndi_send, attrPtzEnable));
@@ -469,6 +477,7 @@ t_jit_ndi_send* jit_ndi_send_new(t_symbol* sourceName)
 	x->attrNumAudioChannels = 0;
 	x->attrFramerate = FRAMERATE_30;
 	x->attrFlip = TRUE;
+	x->attrAlpha = FALSE;
 	x->attrColorMode = COLORMODE_ARGB;
 	x->attrPtzEnable = FALSE;
 	x->attrTallyOnProgram = FALSE;
@@ -569,14 +578,11 @@ static void copy_row_rgb_to_rgbx(const char* src, char* dst, long width)
 	}
 }
 
-// Resizes the NDI frame buffers when the input dimensions change. Width is in input pixels, which in
-// UYVY mode are half the width of the NDI frame.
-t_jit_err jit_ndi_send_update_video_frame_size(t_jit_ndi_send* x, long width, long height)
+// Resizes the NDI frame buffers when the frame dimensions or line stride change
+t_jit_err jit_ndi_send_update_video_frame_size(t_jit_ndi_send* x, long xres, long height, long lineStride)
 {
-	const long xres = width * (x->attrColorMode == COLORMODE_UYVY ? 2 : 1);
-
 	if (xres == x->ndiVideoFrameInfo->xres && height == x->ndiVideoFrameInfo->yres
-		&& x->videoFramebuffers[0] != NULL)
+		&& lineStride == x->ndiVideoFrameInfo->line_stride_in_bytes && x->videoFramebuffers[0] != NULL)
 		return JIT_ERR_NONE;
 
 	jit_ndi_send_free_video_frame_buffers(x);
@@ -592,7 +598,7 @@ t_jit_err jit_ndi_send_update_video_frame_size(t_jit_ndi_send* x, long width, lo
 
 	x->ndiVideoFrameInfo->xres = (int)xres;
 	x->ndiVideoFrameInfo->yres = (int)height;
-	x->ndiVideoFrameInfo->line_stride_in_bytes = (int)(xres * (x->attrColorMode == COLORMODE_UYVY ? 2 : 4));
+	x->ndiVideoFrameInfo->line_stride_in_bytes = (int)lineStride;
 
 	jit_ndi_send_create_video_frame_buffers(x);
 
@@ -658,7 +664,10 @@ t_jit_err jit_ndi_send_matrix_calc(t_jit_ndi_send* x, void* inputs, void* output
 			goto out;
 		}
 
-		err = jit_ndi_send_update_video_frame_size(x, width, height);
+		// A UYVY matrix holds two pixels in each cell
+		err = x->attrColorMode == COLORMODE_UYVY
+			? jit_ndi_send_update_video_frame_size(x, width * 2, height, width * 4)
+			: jit_ndi_send_update_video_frame_size(x, width, height, width * 4);
 		if (err != JIT_ERR_NONE)
 			goto out;
 
@@ -673,7 +682,8 @@ t_jit_err jit_ndi_send_matrix_calc(t_jit_ndi_send* x, void* inputs, void* output
 		case COLORMODE_ARGB:
 			if (inputMatrixInfo.planecount == 4)
 			{
-				x->ndiVideoFrameInfo->FourCC = NDIlib_FourCC_type_RGBA;
+				// Without alpha, NDI can skip encoding the alpha channel
+				x->ndiVideoFrameInfo->FourCC = x->attrAlpha ? NDIlib_FourCC_type_RGBA : NDIlib_FourCC_type_RGBX;
 
 				for (long dy = 0; dy < height; ++dy, srcRow += srcStride, dstRow += dstStride)
 					copy_row_argb_to_rgba(srcRow, dstRow, width);
@@ -738,30 +748,63 @@ t_jit_err jit_ndi_send_jit_gl_texture(t_jit_ndi_send* x, t_symbol* s, long argc,
 	if (dim[0] <= 1 || dim[1] <= 1)
 		return JIT_ERR_NONE;
 
-	t_jit_err err = jit_ndi_send_update_video_frame_size(x, (long)dim[0], (long)dim[1]);
+	const long width = (long)dim[0];
+	const long height = (long)dim[1];
+
+	// RGB textures are converted to UYVY on the GPU unless alpha is wanted, as UYVY is NDI's native
+	// format and half the size to read back. A texture in UYVY color mode already holds packed UYVY.
+	TextureReadFormat format;
+	NDIlib_FourCC_video_type_e fourCC;
+	t_jit_err err;
+
+	if (x->attrColorMode == COLORMODE_UYVY)
+	{
+		format = TEXTUREREAD_FORMAT_JITTER_PLANES;
+		fourCC = NDIlib_FourCC_type_UYVY;
+		err = jit_ndi_send_update_video_frame_size(x, width * 2, height, width * 4);
+	}
+	else if (x->attrAlpha)
+	{
+		format = TEXTUREREAD_FORMAT_BGRA;
+		fourCC = NDIlib_FourCC_type_BGRA;
+		err = jit_ndi_send_update_video_frame_size(x, width, height, width * 4);
+	}
+	else
+	{
+		format = TEXTUREREAD_FORMAT_UYVY;
+		fourCC = NDIlib_FourCC_type_UYVY;
+		err = jit_ndi_send_update_video_frame_size(x, width, height, width * 2);
+	}
+
 	if (err != JIT_ERR_NONE)
 		return err;
+
+	// NDI's color space for YUV frames depends on resolution
+	const long xres = x->ndiVideoFrameInfo->xres;
+	const TextureReadColorimetry colorimetry = xres <= 720 && height <= 576
+		? TEXTUREREAD_COLORIMETRY_BT601
+		: xres > 1920 || height > 1080
+		? TEXTUREREAD_COLORIMETRY_BT2020
+		: TEXTUREREAD_COLORIMETRY_BT709;
 
 	if (x->textureReader == NULL)
 		x->textureReader = jit_ndi_texture_reader_new();
 
 	const TextureReadResult result = jit_ndi_texture_reader_read(x->textureReader, glid,
-		(int)jit_attr_getlong(texture, _sym_rectangle), (long)dim[0], (long)dim[1],
-		x->attrColorMode == COLORMODE_UYVY ? TEXTUREREAD_FORMAT_JITTER_PLANES : TEXTUREREAD_FORMAT_BGRA,
+		(int)jit_attr_getlong(texture, _sym_rectangle), width, height, format, colorimetry,
 		x->videoFramebuffers[x->videoFramebufferIndex], x->ndiVideoFrameInfo->line_stride_in_bytes,
 		x->attrFlip);
 
 	if (result == TEXTUREREAD_ERROR)
 	{
-		jit_object_error((t_object*)x, "Failed to read texture '%s'", jit_atom_getsym(argv)->s_name);
+		jit_object_error((t_object*)x, "Failed to read texture '%s': %s", jit_atom_getsym(argv)->s_name,
+			jit_ndi_texture_reader_get_error(x->textureReader));
 		return JIT_ERR_GENERIC;
 	}
 
 	if (result == TEXTUREREAD_READY)
 	{
-		x->ndiVideoFrameInfo->FourCC = x->attrColorMode == COLORMODE_UYVY
-			                               ? NDIlib_FourCC_type_UYVY
-			                               : NDIlib_FourCC_type_BGRA;
+		x->ndiVideoFrameInfo->FourCC = fourCC;
 		jit_ndi_send_submit_video_frame(x);
 	}
 
@@ -865,8 +908,7 @@ void jit_ndi_send_create_video_frame_buffers(t_jit_ndi_send* x)
 {
 	jit_ndi_send_free_video_frame_buffers(x);
 
-	x->videoFramebufferLength = x->ndiVideoFrameInfo->xres * x->ndiVideoFrameInfo->yres * (
-		x->attrColorMode == COLORMODE_UYVY ? 2 : 4);
+	x->videoFramebufferLength = x->ndiVideoFrameInfo->line_stride_in_bytes * x->ndiVideoFrameInfo->yres;
 
 	for (int i = 0; i < NUM_FRAMEBUFFERS; ++i)
 		x->videoFramebuffers[i] = jit_getbytes(x->videoFramebufferLength);

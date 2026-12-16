@@ -49,7 +49,7 @@
 				<arg name="texture-name" type="symbol" optional="0" />
 			</arglist>
 			<digest>Sends an OpenGL texture</digest>
-			<description>Sends the named texture via NDI. The texture is read back from the GPU asynchronously, so output lags input by two frames. This is faster than converting the texture to a matrix first. In UYVY color mode the texture must hold UYVY data packed in the same way as a UYVY matrix, at half the width of the NDI frame.</description>
+			<description>Sends the named texture via NDI. The texture is read back from the GPU asynchronously, so output lags input by two frames. This is faster than converting the texture to a matrix first. In ARGB color mode the texture is converted to UYVY on the GPU, using BT.601, Rec.709 or Rec.2020 depending on resolution as NDI expects, unless the 'alpha' attribute is enabled. In UYVY color mode the texture must already hold UYVY data packed in the same way as a UYVY matrix, at half the width of the NDI frame.</description>
 		</method>
 
 		<method name='ptz_panic'>
@@ -76,7 +76,7 @@
 	
 		<attribute name='colormode' get='1' set='1' type='long' size='1' >
 			<digest>Input matrices color encoding</digest>
-			<description>Input matrices color encoding. If set to ARGB then object will internally convert to UVYV as all NDI video is sent using this format.</description>
+			<description>Color encoding of input matrices and textures. In ARGB mode, input is RGB(A) and frames are the same size as the input. In UYVY mode, input holds packed UYVY data with two pixels per cell, so frames are twice the input width.</description>
 		</attribute>
 		
 		<attribute name='framerate' get='1' set='1' type='long' size='1' >
@@ -84,6 +84,11 @@
 			<description>The framerate reported to NDI receivers. Frames are sent as soon as they are received at the inlet, so the actual rate is set by the patch.</description>
 		</attribute>
 		
+		<attribute name='alpha' get='1' set='1' type='long' size='1' >
+			<digest>Send the alpha channel</digest>
+			<description>Whether the alpha channel of ARGB input is sent via NDI. Disabled by default, which saves NDI encoding an alpha channel and lets texture input be converted to UYVY on the GPU, the fastest way to send a texture. Has no effect in UYVY color mode.</description>
+		</attribute>
+
 		<attribute name='flip' get='1' set='1' type='long' size='1' >
 			<digest>Flip texture input vertically</digest>
 			<description>Whether textures are flipped vertically when read back, converting OpenGL's bottom-up row order to the top-down order NDI expects. Enabled by default. Has no effect on matrix input.</description>
