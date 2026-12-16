@@ -109,7 +109,6 @@ typedef struct _jit_ndi_send
 	t_atom_long attrNumAudioChannels;
 	ColorMode attrColorMode;
 	t_atom_long attrFramerate;
-	t_bool attrClockVideo;
 	t_bool attrFlip;
 	t_bool attrTallyOnProgram;
 	t_bool attrTallyOnPreview;
@@ -201,7 +200,6 @@ t_jit_err  jit_ndi_send_get_preset_recall(t_jit_ndi_send* x, t_symbol *s, long a
 
 t_jit_err jit_ndi_send_setattr_colormode(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
 t_jit_err jit_ndi_send_setattr_framerate(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
-t_jit_err jit_ndi_send_setattr_clock_video(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
 t_jit_err jit_ndi_send_setattr_ptz_enable(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
 t_jit_err jit_ndi_send_setattr_kvm_enable(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
 t_jit_err jit_ndi_send_setattr_dummy(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
@@ -298,14 +296,6 @@ t_jit_err jit_ndi_send_init()
 	object_addattr_parse(attr, "style", _jit_sym_symbol, 0, "enumindex");
 	object_addattr_parse(attr, "enumvals", _jit_sym_symbol, 0,
 	                     "\"23.98\" \"24\" \"25\" \"29.97\" \"30\" \"48\" \"50\" \"59.98\" \"60\"");
-
-	attr = jit_object_new(_jit_sym_jit_attr_offset, "clock_video", _jit_sym_char, attrflags,
-	                      (method)0L, (method)jit_ndi_send_setattr_clock_video,
-	                      calcoffset(t_jit_ndi_send, attrClockVideo));
-	jit_class_addattr(_jit_ndi_send_class, attr);
-	object_addattr_parse(attr, "label", _jit_sym_symbol, 0, "\"Clock Video\"");
-	object_addattr_parse(attr, "style", _jit_sym_symbol, 0, "onoff");
-	object_addattr_parse(attr, "order", _jit_sym_long, 0, "5");
 
 	attr = jit_object_new(_jit_sym_jit_attr_offset, "flip", _jit_sym_char, attrflags,
 	                      (method)0L, (method)0L, calcoffset(t_jit_ndi_send, attrFlip));
@@ -478,7 +468,6 @@ t_jit_ndi_send* jit_ndi_send_new(t_symbol* sourceName)
 	x->attrSourceName = sourceName;
 	x->attrNumAudioChannels = 0;
 	x->attrFramerate = FRAMERATE_30;
-	x->attrClockVideo = TRUE;
 	x->attrFlip = TRUE;
 	x->attrColorMode = COLORMODE_ARGB;
 	x->attrPtzEnable = FALSE;
@@ -786,7 +775,8 @@ bool jit_ndi_send_create_sender(t_jit_ndi_send* x)
 
 	NDIlib_send_create_t ndiSendCreateDesc = {0};
 	ndiSendCreateDesc.p_ndi_name = x->attrSourceName->s_name;
-	ndiSendCreateDesc.clock_video = x->attrClockVideo;
+	// Jitter's render loop sets the frame timing, and clocking would block it whenever frames arrive early
+	ndiSendCreateDesc.clock_video = FALSE;
 	ndiSendCreateDesc.clock_audio = TRUE;
 
 	x->ndiSendInstance = ndiLib->send_create(&ndiSendCreateDesc);
@@ -1525,25 +1515,6 @@ t_jit_err jit_ndi_send_setattr_framerate(t_jit_ndi_send* x, void* attr, long arg
 	{
 		x->attrFramerate = updatedValue;
 		jit_ndi_send_create_video_frame_struct(x);
-	}
-
-	return JIT_ERR_NONE;
-}
-
-t_jit_err jit_ndi_send_setattr_clock_video(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv)
-{
-	if (argc < 1)
-		return JIT_ERR_NONE;
-
-	const t_bool v = jit_atom_getlong(argv) > 0;
-
-	if (v != x->attrClockVideo)
-	{
-		x->attrClockVideo = v;
-
-		// Clocking can only be set when the NDI sender is created
-		if (x->ndiSendInstance != NULL && !jit_ndi_send_create_sender(x))
-			jit_object_error((t_object*)x, "Failed to recreate NDI sender '%s'", x->attrSourceName->s_name);
 	}
 
 	return JIT_ERR_NONE;

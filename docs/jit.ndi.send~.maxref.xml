@@ -81,14 +81,9 @@
 		
 		<attribute name='framerate' get='1' set='1' type='long' size='1' >
 			<digest>NDI transmission framerate</digest>
-			<description>The framerate at which the input matrix is sent via NDI. Note that this is not connected to the rate at which the matrix is received at the inlet.</description>
+			<description>The framerate reported to NDI receivers. Frames are sent as soon as they are received at the inlet, so the actual rate is set by the patch.</description>
 		</attribute>
 		
-		<attribute name='clock_video' get='1' set='1' type='long' size='1' >
-			<digest>Pace video sending to the framerate</digest>
-			<description>When enabled (the default), NDI paces sending to the 'framerate' attribute, blocking when frames arrive faster than that. Disable this when Jitter's own timing, such as a qmetro or jit.world, drives the frame rate. Changing this recreates the NDI sender.</description>
-		</attribute>
-
 		<attribute name='flip' get='1' set='1' type='long' size='1' >
 			<digest>Flip texture input vertically</digest>
 			<description>Whether textures are flipped vertically when read back, converting OpenGL's bottom-up row order to the top-down order NDI expects. Enabled by default. Has no effect on matrix input.</description>
