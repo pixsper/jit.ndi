@@ -44,6 +44,14 @@
 			<description>Prints the jit.ndi package version to the Max window.</description>
 		</method>
 		
+		<method name='jit_gl_texture'>
+			<arglist>
+				<arg name="texture-name" type="symbol" optional="0" />
+			</arglist>
+			<digest>Sends an OpenGL texture</digest>
+			<description>Sends the named texture via NDI. The texture is read back from the GPU asynchronously, so output lags input by two frames. This is faster than converting the texture to a matrix first. In UYVY color mode the texture must hold UYVY data packed in the same way as a UYVY matrix, at half the width of the NDI frame.</description>
+		</method>
+
 		<method name='ptz_panic'>
 			<digest>Resets the values for ptz_zoom_speed, ptz_pantilt_speed and ptz_focus_speed attributes to zero.</digest>
 			<description>Resets the values for ptz_zoom_speed, ptz_pantilt_speed and ptz_focus_speed attributes to zero. This is intended for use in a situation where a PTZ controller has disconnected whilst still sending adjustment values.</description>
@@ -76,6 +84,16 @@
 			<description>The framerate at which the input matrix is sent via NDI. Note that this is not connected to the rate at which the matrix is received at the inlet.</description>
 		</attribute>
 		
+		<attribute name='clock_video' get='1' set='1' type='long' size='1' >
+			<digest>Pace video sending to the framerate</digest>
+			<description>When enabled (the default), NDI paces sending to the 'framerate' attribute, blocking when frames arrive faster than that. Disable this when Jitter's own timing, such as a qmetro or jit.world, drives the frame rate. Changing this recreates the NDI sender.</description>
+		</attribute>
+
+		<attribute name='flip' get='1' set='1' type='long' size='1' >
+			<digest>Flip texture input vertically</digest>
+			<description>Whether textures are flipped vertically when read back, converting OpenGL's bottom-up row order to the top-down order NDI expects. Enabled by default. Has no effect on matrix input.</description>
+		</attribute>
+
 		<attribute name='ptz_enable' get='1' set='1' type='long' size='1' >
 			<digest>PTZ control enable</digest>
 			<description>Whether PTZ control is allowed for this source. If enabled received PTZ control data will be output from the dump outlet.</description>

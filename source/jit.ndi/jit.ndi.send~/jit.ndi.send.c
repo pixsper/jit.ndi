@@ -29,12 +29,17 @@
 #include <Processing.NDI.Lib.h>
 #include <yxml.h>
 
+#include "jit.ndi.send.gl.h"
+
 #define NUM_FRAMEBUFFERS 2
 #define METADATA_UPDATE_INTERVAL 16
 #define YXML_BUFSIZE 4096
 #define YXML_MAX_ATTR_VALUE_LENGTH 32
 
 extern NDIlib_v5* ndiLib;
+
+// Declared in jit.gl.ob3d.h, which can't be included without the Jitter OpenGL headers
+t_jit_err jit_ob3d_set_context(void* x);
 
 typedef enum _ColorMode
 {
@@ -94,6 +99,8 @@ typedef struct _jit_ndi_send
 	void* videoFramebuffers[NUM_FRAMEBUFFERS];
 	int videoFramebufferIndex;
 
+	jit_ndi_texture_reader* textureReader;
+
 	float* audioFramebuffer;
 	int audioFramebufferPosition;
 	double sampleRate;
@@ -103,6 +110,7 @@ typedef struct _jit_ndi_send
 	ColorMode attrColorMode;
 	t_atom_long attrFramerate;
 	t_bool attrClockVideo;
+	t_bool attrFlip;
 	t_bool attrTallyOnProgram;
 	t_bool attrTallyOnPreview;
 	t_bool attrPtzEnable;
@@ -138,6 +146,7 @@ typedef struct _jit_ndi_send
 
 t_symbol* _sym_argb;
 t_symbol* _sym_uyvy;
+t_symbol* _sym_glid;
 t_symbol* _sym_tally_onprogram;
 t_symbol* _sym_tally_onpreview;
 t_symbol* _sym_ptz_zoom_sensitivity;
@@ -163,6 +172,7 @@ t_jit_ndi_send* jit_ndi_send_new(t_symbol* sourceName);
 void jit_ndi_send_free(t_jit_ndi_send* x);
 
 t_jit_err jit_ndi_send_matrix_calc(t_jit_ndi_send* x, void* inputs, void* outputs);
+t_jit_err jit_ndi_send_jit_gl_texture(t_jit_ndi_send* x, t_symbol* s, long argc, t_atom* argv);
 
 bool jit_ndi_send_create_sender(t_jit_ndi_send* x);
 void jit_ndi_send_free_sender(t_jit_ndi_send* x);
@@ -210,6 +220,7 @@ t_jit_err jit_ndi_send_init()
 {
 	_sym_argb = gensym("argb");
 	_sym_uyvy = gensym("uyvy");
+	_sym_glid = gensym("glid");
 	_sym_tally_onprogram = gensym("tally_onprogram");
 	_sym_tally_onpreview = gensym("tally_onpreview");
 	_sym_ptz_zoom_sensitivity = gensym("ptz_zoom_sensitivity");
@@ -241,6 +252,7 @@ t_jit_err jit_ndi_send_init()
 	jit_class_addmethod(_jit_ndi_send_class, (method)jit_ndi_send_ptz_panic, "ptz_panic", 0L);
 	
 	jit_class_addmethod(_jit_ndi_send_class, (method)jit_ndi_send_matrix_calc, "matrix_calc", A_CANT, 0L);
+	jit_class_addmethod(_jit_ndi_send_class, (method)jit_ndi_send_jit_gl_texture, "jit_gl_texture", A_GIMME, 0L);
 
 	jit_class_addmethod(_jit_ndi_send_class, (method)jit_object_register, "register", A_CANT, 0L);
 
@@ -292,6 +304,13 @@ t_jit_err jit_ndi_send_init()
 	                      calcoffset(t_jit_ndi_send, attrClockVideo));
 	jit_class_addattr(_jit_ndi_send_class, attr);
 	object_addattr_parse(attr, "label", _jit_sym_symbol, 0, "\"Clock Video\"");
+	object_addattr_parse(attr, "style", _jit_sym_symbol, 0, "onoff");
+	object_addattr_parse(attr, "order", _jit_sym_long, 0, "5");
+
+	attr = jit_object_new(_jit_sym_jit_attr_offset, "flip", _jit_sym_char, attrflags,
+	                      (method)0L, (method)0L, calcoffset(t_jit_ndi_send, attrFlip));
+	jit_class_addattr(_jit_ndi_send_class, attr);
+	object_addattr_parse(attr, "label", _jit_sym_symbol, 0, "\"Flip Texture Input\"");
 	object_addattr_parse(attr, "style", _jit_sym_symbol, 0, "onoff");
 	object_addattr_parse(attr, "order", _jit_sym_long, 0, "5");
 
@@ -460,6 +479,7 @@ t_jit_ndi_send* jit_ndi_send_new(t_symbol* sourceName)
 	x->attrNumAudioChannels = 0;
 	x->attrFramerate = FRAMERATE_30;
 	x->attrClockVideo = TRUE;
+	x->attrFlip = TRUE;
 	x->attrColorMode = COLORMODE_ARGB;
 	x->attrPtzEnable = FALSE;
 	x->attrTallyOnProgram = FALSE;
@@ -471,6 +491,7 @@ t_jit_ndi_send* jit_ndi_send_new(t_symbol* sourceName)
 	for (int i = 0; i < NUM_FRAMEBUFFERS; ++i)
 		x->videoFramebuffers[i] = NULL;
 	x->ndiVideoFrameInfo = NULL;
+	x->textureReader = NULL;
 
 	x->audioFramebuffer = NULL;
 	x->ndiAudioFrameInfo = NULL;
@@ -528,6 +549,8 @@ void jit_ndi_send_free(t_jit_ndi_send* x)
 	jit_ndi_send_free_video_frame_buffers(x);
 	jit_ndi_send_free_video_frame_struct(x);
 	jit_ndi_send_free_sender(x);
+
+	jit_ndi_texture_reader_free(x->textureReader);
 
 	clock_free(x->receiveClock);
 }
@@ -693,6 +716,67 @@ t_jit_err jit_ndi_send_matrix_calc(t_jit_ndi_send* x, void* inputs, void* output
 out:
 	jit_object_method(inputMatrix, _jit_sym_lock, inputLock);
 	return err;
+}
+
+
+t_jit_err jit_ndi_send_jit_gl_texture(t_jit_ndi_send* x, t_symbol* s, long argc, t_atom* argv)
+{
+	if (argc < 1 || atom_gettype(argv) != A_SYM)
+		return JIT_ERR_INVALID_INPUT;
+
+	void* texture = jit_object_findregistered(jit_atom_getsym(argv));
+	if (texture == NULL)
+	{
+		jit_object_error((t_object*)x, "Unable to find texture '%s'", jit_atom_getsym(argv)->s_name);
+		return JIT_ERR_INVALID_INPUT;
+	}
+
+	const unsigned int glid = (unsigned int)jit_attr_getlong(texture, _sym_glid);
+	t_atom_long dim[2] = { 0, 0 };
+	jit_attr_getlong_array(texture, _jit_sym_dim, 2, dim);
+
+	// Textures are normally sent while their context is current, but make it current if not
+	if (!jit_ndi_texture_reader_has_context())
+		jit_ob3d_set_context(texture);
+
+	if (glid == 0 || !jit_ndi_texture_reader_has_context())
+	{
+		jit_object_error((t_object*)x, "Texture '%s' has no OpenGL context", jit_atom_getsym(argv)->s_name);
+		return JIT_ERR_INVALID_INPUT;
+	}
+
+	// TODO: Remove this when gl issue resolved
+	if (dim[0] <= 1 || dim[1] <= 1)
+		return JIT_ERR_NONE;
+
+	t_jit_err err = jit_ndi_send_update_video_frame_size(x, (long)dim[0], (long)dim[1]);
+	if (err != JIT_ERR_NONE)
+		return err;
+
+	if (x->textureReader == NULL)
+		x->textureReader = jit_ndi_texture_reader_new();
+
+	const TextureReadResult result = jit_ndi_texture_reader_read(x->textureReader, glid,
+		(int)jit_attr_getlong(texture, _sym_rectangle), (long)dim[0], (long)dim[1],
+		x->attrColorMode == COLORMODE_UYVY ? TEXTUREREAD_FORMAT_JITTER_PLANES : TEXTUREREAD_FORMAT_BGRA,
+		x->videoFramebuffers[x->videoFramebufferIndex], x->ndiVideoFrameInfo->line_stride_in_bytes,
+		x->attrFlip);
+
+	if (result == TEXTUREREAD_ERROR)
+	{
+		jit_object_error((t_object*)x, "Failed to read texture '%s'", jit_atom_getsym(argv)->s_name);
+		return JIT_ERR_GENERIC;
+	}
+
+	if (result == TEXTUREREAD_READY)
+	{
+		x->ndiVideoFrameInfo->FourCC = x->attrColorMode == COLORMODE_UYVY
+			                               ? NDIlib_FourCC_type_UYVY
+			                               : NDIlib_FourCC_type_BGRA;
+		jit_ndi_send_submit_video_frame(x);
+	}
+
+	return JIT_ERR_NONE;
 }
 
 

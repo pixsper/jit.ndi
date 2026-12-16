@@ -77,6 +77,7 @@ void max_jit_ndi_send_free(t_max_jit_ndi_send* x);
 void max_jit_ndi_send_assist(t_max_jit_ndi_send* x, void* b, long io, long index, char* s);
 
 void max_jit_ndi_send_notify(t_max_jit_ndi_send* x, t_symbol* s, t_symbol* msg, void* ob, void* data);
+void max_jit_ndi_send_jit_gl_texture(t_max_jit_ndi_send* x, t_symbol* s, long argc, t_atom* argv);
 
 void max_jit_ndi_send_dsp64(t_max_jit_ndi_send* x, t_object* dsp64, short* count, double samplerate, long maxvectorsize, long flags);
 long max_jit_ndi_send_multichanneloutputs(t_max_jit_ndi_send* x, long outletIndex);
@@ -136,6 +137,9 @@ void ext_main(void* r)
 
 	class_addmethod(maxclass, (method)max_jit_ndi_send_assist, "assist", A_CANT, 0);
 	class_addmethod(maxclass, (method)max_jit_ndi_send_notify, "notify", A_CANT, 0);
+
+	// Replaces the matrix operator wrapper's handling, which reads textures back synchronously into a matrix
+	class_addmethod(maxclass, (method)max_jit_ndi_send_jit_gl_texture, "jit_gl_texture", A_GIMME, 0);
 	class_addmethod(maxclass, (method)max_jit_ndi_send_dsp64, "dsp64", A_CANT, 0);
 	class_addmethod(maxclass, (method)max_jit_ndi_send_multichanneloutputs, "multichanneloutputs", A_CANT, 0);
 	
@@ -192,6 +196,11 @@ void* max_jit_ndi_send_new(t_symbol *s, long argc, t_atom *argv)
 	return x;
 }
 
+void max_jit_ndi_send_jit_gl_texture(t_max_jit_ndi_send* x, t_symbol* s, long argc, t_atom* argv)
+{
+	jit_object_method(max_jit_obex_jitob_get(x), s, s, argc, argv);
+}
+
 void max_jit_ndi_send_free(t_max_jit_ndi_send *x)
 {
 	dsp_free((t_pxobject *)x);
@@ -207,7 +216,7 @@ void max_jit_ndi_send_assist(t_max_jit_ndi_send* x, void* b, long io, long index
         case 1:
             switch (index) {
                 case 0:
-                    strncpy_zero(s, "(matrix, multi-channel signal) in", 512);
+                    strncpy_zero(s, "(matrix, texture, multi-channel signal) in", 512);
                     break;
             }
             break;

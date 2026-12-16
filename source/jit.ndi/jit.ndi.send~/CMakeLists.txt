@@ -9,6 +9,7 @@ include_directories(
 
 set(PROJECT_SRC
 		"jit.ndi.send.c"
+		"jit.ndi.send.gl.c"
 		"max.jit.ndi.send~.c"
 		"${MAX_SDK_INCLUDES}/common/commonsyms.c"
 )
@@ -25,5 +26,11 @@ target_link_libraries(
 		newtek-ndi-sdk
 		yxml
 )
+
+if (APPLE)
+	target_link_libraries(${PROJECT_NAME} PRIVATE "-framework OpenGL")
+elseif (WIN32)
+	target_link_libraries(${PROJECT_NAME} PRIVATE opengl32)
+endif ()
 
 include(../../max-sdk-base/script/max-posttarget.cmake)
