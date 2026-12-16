@@ -102,6 +102,7 @@ typedef struct _jit_ndi_send
 	t_atom_long attrNumAudioChannels;
 	ColorMode attrColorMode;
 	t_atom_long attrFramerate;
+	t_bool attrClockVideo;
 	t_bool attrTallyOnProgram;
 	t_bool attrTallyOnPreview;
 	t_bool attrPtzEnable;
@@ -190,6 +191,7 @@ t_jit_err  jit_ndi_send_get_preset_recall(t_jit_ndi_send* x, t_symbol *s, long a
 
 t_jit_err jit_ndi_send_setattr_colormode(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
 t_jit_err jit_ndi_send_setattr_framerate(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
+t_jit_err jit_ndi_send_setattr_clock_video(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
 t_jit_err jit_ndi_send_setattr_ptz_enable(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
 t_jit_err jit_ndi_send_setattr_kvm_enable(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
 t_jit_err jit_ndi_send_setattr_dummy(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv);
@@ -285,13 +287,21 @@ t_jit_err jit_ndi_send_init()
 	object_addattr_parse(attr, "enumvals", _jit_sym_symbol, 0,
 	                     "\"23.98\" \"24\" \"25\" \"29.97\" \"30\" \"48\" \"50\" \"59.98\" \"60\"");
 
+	attr = jit_object_new(_jit_sym_jit_attr_offset, "clock_video", _jit_sym_char, attrflags,
+	                      (method)0L, (method)jit_ndi_send_setattr_clock_video,
+	                      calcoffset(t_jit_ndi_send, attrClockVideo));
+	jit_class_addattr(_jit_ndi_send_class, attr);
+	object_addattr_parse(attr, "label", _jit_sym_symbol, 0, "\"Clock Video\"");
+	object_addattr_parse(attr, "style", _jit_sym_symbol, 0, "onoff");
+	object_addattr_parse(attr, "order", _jit_sym_long, 0, "5");
+
 	attr = jit_object_new(_jit_sym_jit_attr_offset, "ptz_enable", _jit_sym_char, attrflags,
 	                      (method)0L, (method)jit_ndi_send_setattr_ptz_enable,
 	                      calcoffset(t_jit_ndi_send, attrPtzEnable));
 	jit_class_addattr(_jit_ndi_send_class, attr);
 	object_addattr_parse(attr, "label", _jit_sym_symbol, 0, "\"PTZ Enabled\"");
 	object_addattr_parse(attr, "style", _jit_sym_symbol, 0, "onoff");
-	object_addattr_parse(attr, "order", _jit_sym_long, 0, "5");
+	object_addattr_parse(attr, "order", _jit_sym_long, 0, "6");
 
 	attr = jit_object_new(_jit_sym_jit_attr_offset, "kvm_enable", _jit_sym_char, attrflags,
 	                      (method)0L, (method)jit_ndi_send_setattr_kvm_enable,
@@ -299,7 +309,7 @@ t_jit_err jit_ndi_send_init()
 	jit_class_addattr(_jit_ndi_send_class, attr);
 	object_addattr_parse(attr, "label", _jit_sym_symbol, 0, "\"KVM Enabled\"");
 	object_addattr_parse(attr, "style", _jit_sym_symbol, 0, "onoff");
-	object_addattr_parse(attr, "order", _jit_sym_long, 0, "6");
+	object_addattr_parse(attr, "order", _jit_sym_long, 0, "7");
 
 	attr = jit_object_new(_jit_sym_jit_attr_offset, "tally_onprogram", _jit_sym_char, attrflags,
 	                      (method)0L, (method)jit_ndi_send_setattr_dummy,
@@ -449,6 +459,7 @@ t_jit_ndi_send* jit_ndi_send_new(t_symbol* sourceName)
 	x->attrSourceName = sourceName;
 	x->attrNumAudioChannels = 0;
 	x->attrFramerate = FRAMERATE_30;
+	x->attrClockVideo = TRUE;
 	x->attrColorMode = COLORMODE_ARGB;
 	x->attrPtzEnable = FALSE;
 	x->attrTallyOnProgram = FALSE;
@@ -522,6 +533,72 @@ void jit_ndi_send_free(t_jit_ndi_send* x)
 }
 
 
+// Jitter ARGB bytes to NDI RGBA bytes. On little-endian targets each pixel loads as 0xBBGGRRAA, so
+// rotating right by 8 bits gives 0xAABBGGRR, which stores as R, G, B, A. Compilers vectorize this loop.
+static void copy_row_argb_to_rgba(const char* src, char* dst, long width)
+{
+	for (long i = 0; i < width; ++i)
+	{
+		uint32_t v;
+		memcpy(&v, src + i * 4, 4);
+		v = (v >> 8) | (v << 24);
+		memcpy(dst + i * 4, &v, 4);
+	}
+}
+
+static void copy_row_rgb_to_rgbx(const char* src, char* dst, long width)
+{
+	for (long i = 0; i < width; ++i)
+	{
+		dst[i * 4] = src[i * 3];
+		dst[i * 4 + 1] = src[i * 3 + 1];
+		dst[i * 4 + 2] = src[i * 3 + 2];
+		dst[i * 4 + 3] = (char)255;
+	}
+}
+
+// Resizes the NDI frame buffers when the input dimensions change. Width is in input pixels, which in
+// UYVY mode are half the width of the NDI frame.
+t_jit_err jit_ndi_send_update_video_frame_size(t_jit_ndi_send* x, long width, long height)
+{
+	const long xres = width * (x->attrColorMode == COLORMODE_UYVY ? 2 : 1);
+
+	if (xres == x->ndiVideoFrameInfo->xres && height == x->ndiVideoFrameInfo->yres
+		&& x->videoFramebuffers[0] != NULL)
+		return JIT_ERR_NONE;
+
+	jit_ndi_send_free_video_frame_buffers(x);
+
+	if (xres % 2 == 1 || height % 2 == 1)
+	{
+		jit_object_error((t_object*)x, "NDI frame dimensions must be divisible by 2");
+		x->ndiVideoFrameInfo->xres = -1;
+		x->ndiVideoFrameInfo->yres = -1;
+		x->ndiVideoFrameInfo->line_stride_in_bytes = 0;
+		return JIT_ERR_MISMATCH_DIM;
+	}
+
+	x->ndiVideoFrameInfo->xres = (int)xres;
+	x->ndiVideoFrameInfo->yres = (int)height;
+	x->ndiVideoFrameInfo->line_stride_in_bytes = (int)(xres * (x->attrColorMode == COLORMODE_UYVY ? 2 : 4));
+
+	jit_ndi_send_create_video_frame_buffers(x);
+
+	return JIT_ERR_NONE;
+}
+
+// Sends the frame buffer that has just been filled, then moves on to the next one. NDI keeps reading
+// the submitted buffer until the next async send call, so it must not be written to until then.
+void jit_ndi_send_submit_video_frame(t_jit_ndi_send* x)
+{
+	x->ndiVideoFrameInfo->p_data = x->videoFramebuffers[x->videoFramebufferIndex];
+
+	++x->videoFramebufferIndex;
+	x->videoFramebufferIndex %= NUM_FRAMEBUFFERS;
+
+	ndiLib->send_send_video_async_v2(x->ndiSendInstance, x->ndiVideoFrameInfo);
+}
+
 t_jit_err jit_ndi_send_matrix_calc(t_jit_ndi_send* x, void* inputs, void* outputs)
 {
 	t_jit_err err = JIT_ERR_NONE;
@@ -559,93 +636,54 @@ t_jit_err jit_ndi_send_matrix_calc(t_jit_ndi_send* x, void* inputs, void* output
 			goto out;
 		}
 
-		if (inputMatrixInfo.dim[0] != x->ndiVideoFrameInfo->xres / (x->attrColorMode == COLORMODE_UYVY ? 2 : 1) ||
-			inputMatrixInfo.dim[1] != x->ndiVideoFrameInfo->yres)
+		const long width = inputMatrixInfo.dim[0];
+		const long height = inputMatrixInfo.dim[1];
+
+		if (x->attrColorMode == COLORMODE_UYVY ? inputMatrixInfo.planecount != 4
+			: inputMatrixInfo.planecount != 3 && inputMatrixInfo.planecount != 4)
 		{
-			jit_ndi_send_free_video_frame_buffers(x);
-
-			x->ndiVideoFrameInfo->xres = inputMatrixInfo.dim[0] * (x->attrColorMode == COLORMODE_UYVY ? 2 : 1);
-			x->ndiVideoFrameInfo->yres = inputMatrixInfo.dim[1];
-			x->ndiVideoFrameInfo->line_stride_in_bytes = x->ndiVideoFrameInfo->xres * (
-				x->attrColorMode == COLORMODE_UYVY ? 2 : 4);
-
-			if (x->ndiVideoFrameInfo->xres % 2 == 1 || x->ndiVideoFrameInfo->yres % 2 == 1)
-			{
-				err = JIT_ERR_MISMATCH_DIM;
-				jit_object_error((t_object*)x, "NDI frame dimensions must be divisible by 2");
-				x->ndiVideoFrameInfo->xres = -1;
-				x->ndiVideoFrameInfo->yres = -1;
-				x->ndiVideoFrameInfo->line_stride_in_bytes = 0;
-				goto out;
-			}
-
-			jit_ndi_send_create_video_frame_buffers(x);
+			err = JIT_ERR_MISMATCH_PLANE;
+			goto out;
 		}
 
-		char* src = inputData;
-		char* dst = x->videoFramebuffers[x->videoFramebufferIndex];
+		err = jit_ndi_send_update_video_frame_size(x, width, height);
+		if (err != JIT_ERR_NONE)
+			goto out;
 
+		const long srcStride = inputMatrixInfo.dimstride[1];
+		const long dstStride = x->ndiVideoFrameInfo->line_stride_in_bytes;
+		const char* srcRow = inputData;
+		char* dstRow = x->videoFramebuffers[x->videoFramebufferIndex];
 
 		switch (x->attrColorMode)
 		{
 		default:
 		case COLORMODE_ARGB:
+			if (inputMatrixInfo.planecount == 4)
 			{
-				if (inputMatrixInfo.planecount != 3 && inputMatrixInfo.planecount != 4)
-				{
-					err = JIT_ERR_MISMATCH_PLANE;
-					goto out;
-				}
+				x->ndiVideoFrameInfo->FourCC = NDIlib_FourCC_type_RGBA;
 
-				x->ndiVideoFrameInfo->FourCC = inputMatrixInfo.planecount == 3
-					                               ? NDIlib_FourCC_type_RGBX
-					                               : NDIlib_FourCC_type_RGBA;
+				for (long dy = 0; dy < height; ++dy, srcRow += srcStride, dstRow += dstStride)
+					copy_row_argb_to_rgba(srcRow, dstRow, width);
+			}
+			else
+			{
+				x->ndiVideoFrameInfo->FourCC = NDIlib_FourCC_type_RGBX;
 
-				for (int dy = 0; dy < inputMatrixInfo.dim[1]; ++dy)
-				{
-					for (int dx = 0; dx < inputMatrixInfo.dim[0]; ++dx)
-					{
-						*(dst + 3) = inputMatrixInfo.planecount == 3 ? 255 : *(src++);
-						*(dst) = *(src++);
-						*(dst + 1) = *(src++);
-						*(dst + 2) = *(src++);
-
-						dst += 4;
-					}
-				}
+				for (long dy = 0; dy < height; ++dy, srcRow += srcStride, dstRow += dstStride)
+					copy_row_rgb_to_rgbx(srcRow, dstRow, width);
 			}
 			break;
 
 		case COLORMODE_UYVY:
-			{
-				if (inputMatrixInfo.planecount != 4)
-				{
-					err = JIT_ERR_MISMATCH_PLANE;
-					goto out;
-				}
+			x->ndiVideoFrameInfo->FourCC = NDIlib_FourCC_type_UYVY;
 
-				x->ndiVideoFrameInfo->FourCC = NDIlib_FourCC_type_UYVY;
-
-				for (int dy = 0; dy < inputMatrixInfo.dim[1]; ++dy)
-				{
-					for (int dx = 0; dx < inputMatrixInfo.dim[0]; ++dx)
-					{
-						*(dst++) = *(src++);
-						*(dst++) = *(src++);
-						*(dst++) = *(src++);
-						*(dst++) = *(src++);
-					}
-				}
-			}
+			for (long dy = 0; dy < height; ++dy, srcRow += srcStride, dstRow += dstStride)
+				memcpy(dstRow, srcRow, width * 4);
 			break;
 		}
 
-		x->ndiVideoFrameInfo->p_data = x->videoFramebuffers[x->videoFramebufferIndex];
-
-		++x->videoFramebufferIndex;
-		x->videoFramebufferIndex %= NUM_FRAMEBUFFERS;
-
-		ndiLib->send_send_video_async_v2(x->ndiSendInstance, x->ndiVideoFrameInfo);
+		jit_ndi_send_submit_video_frame(x);
 	}
 	else
 	{
@@ -664,7 +702,7 @@ bool jit_ndi_send_create_sender(t_jit_ndi_send* x)
 
 	NDIlib_send_create_t ndiSendCreateDesc = {0};
 	ndiSendCreateDesc.p_ndi_name = x->attrSourceName->s_name;
-	ndiSendCreateDesc.clock_video = TRUE;
+	ndiSendCreateDesc.clock_video = x->attrClockVideo;
 	ndiSendCreateDesc.clock_audio = TRUE;
 
 	x->ndiSendInstance = ndiLib->send_create(&ndiSendCreateDesc);
@@ -1347,7 +1385,12 @@ t_jit_err jit_ndi_send_setattr_colormode(t_jit_ndi_send* x, void* attr, long arg
 	if (x->attrColorMode != updatedValue)
 	{
 		x->attrColorMode = updatedValue;
-		jit_ndi_send_create_video_frame_buffers(x);
+
+		// Frame size and line stride depend on the color mode, so reallocate on the next frame
+		jit_ndi_send_free_video_frame_buffers(x);
+		x->ndiVideoFrameInfo->xres = -1;
+		x->ndiVideoFrameInfo->yres = -1;
+		x->ndiVideoFrameInfo->line_stride_in_bytes = 0;
 	}
 
 	return JIT_ERR_NONE;
@@ -1398,6 +1441,25 @@ t_jit_err jit_ndi_send_setattr_framerate(t_jit_ndi_send* x, void* attr, long arg
 	{
 		x->attrFramerate = updatedValue;
 		jit_ndi_send_create_video_frame_struct(x);
+	}
+
+	return JIT_ERR_NONE;
+}
+
+t_jit_err jit_ndi_send_setattr_clock_video(t_jit_ndi_send* x, void* attr, long argc, t_atom* argv)
+{
+	if (argc < 1)
+		return JIT_ERR_NONE;
+
+	const t_bool v = jit_atom_getlong(argv) > 0;
+
+	if (v != x->attrClockVideo)
+	{
+		x->attrClockVideo = v;
+
+		// Clocking can only be set when the NDI sender is created
+		if (x->ndiSendInstance != NULL && !jit_ndi_send_create_sender(x))
+			jit_object_error((t_object*)x, "Failed to recreate NDI sender '%s'", x->attrSourceName->s_name);
 	}
 
 	return JIT_ERR_NONE;
